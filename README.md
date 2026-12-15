@@ -43,8 +43,9 @@ chatbot-muse-bridge/
 │   └── state/
 │       └── credentials.example.json   # 凭证模板，只有占位符
 ├── dingtalk/
-│   ├── daemon.py              # 钉钉 Stream daemon（Python）
-│   ├── requirements.txt       # dingtalk-stream==0.24.3
+│   ├── daemon.py              # 钉钉 Stream daemon（Python，白名单+表情反馈）
+│   ├── register_qr.py         # 扫码创建机器人（device flow，凭证自动落盘）
+│   ├── requirements.txt       # dingtalk-stream==0.24.3 + requests + qrcode
 │   ├── keepalive.sh           # daemon 保活
 │   ├── hook-poll.sh           # 每 5 秒轮询 hook 脚本
 │   └── state/
@@ -117,20 +118,35 @@ client.register_callback_handler(ChatbotMessage.TOPIC, handler)
 
 收到的消息写 `inbox/`；回复走该条消息自带的 session webhook（SDK 的 `ChatbotHandler.reply_text` 直接 POST 到它，不用另外取 access token）。没凭证时 daemon 直接退出（exit 2），不发起网络连接。
 
+在此基础上本 fork 给钉钉桥加了三件事（2026-12-15 端到端实测）：
+
+- **扫码创建机器人**：`dingtalk/register_qr.py` 走钉钉 device flow 注册协议（与钉钉官方 OpenClaw connector 同一入口），生成二维码，机主用钉钉扫码点「一键创建新机器人」后，Client ID/Secret 自动回到本机 `state/credentials.json`（0600），不用手动复制 Secret。注意扫码页会显示 OpenClaw 品牌，那是钉钉给这个注册入口的统一命名，机器人实际连的是本机这个桥。
+- **发送者白名单 + 一次性配对码绑定**：`state/allowlist.json` 为空时是配对模式，消息带 `pairing_pending` 标记进 inbox，由 worker 核对一次性配对码（`state/pairing.json`，私聊发送）后把机主的 staff_id/user_id 写入白名单；绑定后只有机主本人的消息会唤醒 Muse，其他人 @ 机器人会在下载媒体之前就被丢弃。
+- **Thinking/Done 表情反馈**：收到消息立刻在原消息上贴 🤔Thinking，回复发完撤下换 🥳Done（钉钉 `robot/emotion/reply|recall` 接口，access token 带缓存，best-effort，失败不挡收发）。踩坑记录：回调的 `msgId` 是含 `+`/`/`/`=` 的加密串，**不能**拿清洗后的文件名 id 当 `openMsgId`，否则接口恒报 `msg.dec.err`；daemon 现在把原始 msgId 存进 inbox 的 `raw_message_id` 字段专供表情接口，文件名 id 用 sha256 确定性映射。
+
 ### 部署步骤
 
-1. **在钉钉开放平台建机器人（需要企业管理员账号）。**
-   - 打开钉钉开放平台，创建一个**企业内部应用**。
-   - 应用里加**机器人**能力，消息接收方式选 **Stream 模式**（不要选 HTTP 回调，本桥没配公网地址）。
-   - 权限里把机器人收发消息相关的权限开好，按控制台提示勾选。
-   - 发布应用，把机器人加进你自己的单聊（私聊），也可以拉进群聊（群里 @ 它才收得到），可用范围加上你自己。
-   - 在应用的**凭证与基础信息**页，复制 **Client ID** 和 **Client Secret**。
+1. **建机器人，二选一：**
+   - **扫码创建（推荐，免手动复制 Secret）。** 先装好依赖（第 2 步的前三行），然后：
+     ```bash
+     cd dingtalk
+     .venv/bin/python register_qr.py begin   # 生成 state/registration-qr.png 并打印授权链接
+     .venv/bin/python register_qr.py poll    # 后台轮询，扫码成功后凭证自动落盘
+     ```
+     用钉钉扫二维码（或打开授权链接），点「一键创建新机器人」。扫码页显示 OpenClaw 品牌是钉钉注册入口的统一命名，见上文说明。二维码默认 2 小时有效；凭证只写进 `state/credentials.json`（0600），不打印。
+   - **手动在钉钉开放平台建（需要企业管理员账号）。**
+     - 打开钉钉开放平台，创建一个**企业内部应用**。
+     - 应用里加**机器人**能力，消息接收方式选 **Stream 模式**（不要选 HTTP 回调，本桥没配公网地址）。
+     - 权限里把机器人收发消息相关的权限开好，按控制台提示勾选。
+     - 发布应用，把机器人加进你自己的单聊（私聊），也可以拉进群聊（群里 @ 它才收得到），可用范围加上你自己。
+     - 在应用的**凭证与基础信息**页，复制 **Client ID** 和 **Client Secret**，按第 2 步填进 `state/credentials.json`。
 
-2. **填凭证、启动。**
+2. **填凭证（手动建时）、启动。**
    ```bash
    cd dingtalk
    python3 -m venv .venv
    .venv/bin/pip install -r requirements.txt
+   # 扫码创建的跳过下面三行，凭证已经自动落盘
    cp state/credentials.example.json state/credentials.json
    chmod 600 state/credentials.json
    # 用编辑器把 credentials.json 里的两项换成你复制的真值，别贴进聊天记录、别提交
@@ -140,7 +156,9 @@ client.register_callback_handler(ChatbotMessage.TOPIC, handler)
 
 3. **装 hook。** 把 `dingtalk/hook-poll.sh` 复制到 Muse 的 hooks 脚本目录，注册一个每 5 秒的 hook（id 建议 `dingtalk-muse-poll`）。worker 指令模板见下一节。
 
-4. **发一句测试。** 在钉钉里私聊机器人发一句，看能不能回。
+4. **配对绑定机主。** 生成一个一次性配对码写进 `state/pairing.json`（0600），在钉钉里**私聊**机器人发送这个码；worker 核对一致后把你的 staff_id/user_id 写入 `state/allowlist.json` 并删除配对文件。绑定后只有你本人的消息会唤醒 Muse。注意配对必须私聊，群聊里的码不算数。
+
+5. **发一句测试。** 在钉钉里私聊机器人发一句：应该先在你的消息上看到 🤔Thinking 表情，回复到达后换成 🥳Done。
 
 ### 钉钉收发能力（已实测）
 
@@ -148,11 +166,13 @@ client.register_callback_handler(ChatbotMessage.TOPIC, handler)
 - 发：文字，按 4000 字分片发送；markdown：outbox 里 `kind="markdown"`，`title` 为卡片标题，`text` 里可用 `![alt](url)` 嵌图片——钉钉机器人回复通道本身不支持直接发图片文件，图片需先放到公开链接上再以 markdown 发出（2026-11-13 已实测：头像图在钉钉对话里直接显示出来）。
 - 回复走消息自带的 session webhook，约 90 分钟过期（2026-11-13 实测：收到后约 90 分钟）。Muse 回得太晚那条就发不出去，daemon 会归档到 `sent/` 并写明原因。
 - 去重：同一条消息已发过相同正文时，daemon 不会重发（`sent/` 里已有 `status=sent` 且 `text` 相同的记录时，本次任务归档为 `duplicate`）。
+- 表情反馈：收到消息贴 🤔Thinking，回复成功后撤 Thinking 贴 🥳Done，回复失败/过期/不支持的类型只撤 Thinking 不贴 Done。私聊和群聊 @ 都已实测（2026-12-15）。
 
 ### 钉钉已知限制
 
 - 私聊和群聊都支持。群里只有 @ 机器人它才收得到，没 @ 的消息钉钉不会推过来；回的时候会自动 @ 提问的人。群语音钉钉不推，群里收不到语音，只能发文字。
 - 一个机器人身份只给一个网关用。给 Muse 新建一个，别复用其他机器人的身份。
+- 回复延迟主要来自每条消息冷启动一个 Muse worker（实测约 20–40 秒），Thinking 表情就是为了这段时间不干等。
 
 ## 飞书桥：feishu/
 

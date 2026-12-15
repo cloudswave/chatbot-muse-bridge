@@ -15,6 +15,15 @@ sent/
 media/
 .venv/
 __pycache__/
+dingtalk/state/credentials.json
+dingtalk/state/allowlist.json
+dingtalk/state/pairing.json
+dingtalk/state/registration.json
+dingtalk/state/registration-qr.png
+dingtalk/state/heartbeat.json
+dingtalk/state/daemon.pid
+dingtalk/state/keepalive.lock
+dingtalk/state/last-start.txt
 feishu/state/credentials.json
 feishu/inbox/
 feishu/outbox/

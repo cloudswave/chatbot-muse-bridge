@@ -24,6 +24,7 @@ media/incoming/ 供 worker 直接看；语音按钉钉服务端给的 recognitio
 日志只记消息长度和消息 ID，不记正文，不记 sessionWebhook。
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -46,6 +47,8 @@ MAX_MEDIA_BYTES = 20 * 1024 * 1024
 CRED_PATH = os.path.join(STATE, 'credentials.json')
 HEARTBEAT_PATH = os.path.join(STATE, 'heartbeat.json')
 PID_PATH = os.path.join(STATE, 'daemon.pid')
+ALLOWLIST_PATH = os.path.join(STATE, 'allowlist.json')
+PAIRING_PATH = os.path.join(STATE, 'pairing.json')
 
 # 回复分片长度：只是个保守猜测，不是钉钉核实过的上限，联调后按实测调。
 CHUNK_LIMIT = 4000
@@ -92,10 +95,17 @@ def read_json(path):
 
 
 def safe_msg_id(raw):
-    """inbox/outbox 文件名只允许安全字符，防路径穿越。"""
+    """inbox/outbox 文件名只允许安全字符，防路径穿越。
+
+    注意：钉钉回调的 msgId 是加密串（含 +/= 等字符），不合文件名规则。
+    以前这里返回随机 uuid，导致表情接口拿到的 openMsgId 是假的，
+    恒报 msg.dec.err（2026-12-15 定位）。现在用 sha256 确定性映射，
+    原始 msgId 另存 record['raw_message_id'] 供表情接口使用。"""
     raw = str(raw or '')
     if raw and re.fullmatch(r'[A-Za-z0-9_.\-]+', raw):
         return raw
+    if raw:
+        return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]
     return uuid.uuid4().hex
 
 
@@ -111,6 +121,135 @@ def load_credentials():
     if not isinstance(client_secret, str) or not client_secret.strip():
         return None
     return client_id.strip(), client_secret.strip()
+
+
+def load_allowlist():
+    """state/allowlist.json {"staff_ids": [...], "user_ids": [...]}。
+    两列都空 = 配对中（尚未绑定机主），消息带 pairing_pending 标记进 inbox，
+    由 worker 用一次性配对码核对后写入白名单。非空 = 只收名单内发送者。"""
+    data = read_json(ALLOWLIST_PATH)
+    if not isinstance(data, dict):
+        return [], []
+    staff = [str(x) for x in data.get('staff_ids') or [] if str(x).strip()]
+    users = [str(x) for x in data.get('user_ids') or [] if str(x).strip()]
+    return staff, users
+
+
+# ---------------------------------------------------------- 表情反馈
+# 参考 Ekko/Hermes 与钉钉官方 OpenClaw connector：收到消息先在原消息上
+# 贴 🤔Thinking，回复发完撤下 Thinking 再贴 🥳Done，让用户不用干等。
+# API：POST api.dingtalk.com/v1.0/robot/emotion/reply|recall，
+# 需 access token（oauth2/accessToken，appKey/appSecret 换，带缓存）。
+# 表情是 best-effort：失败只记日志，绝不挡消息收发。
+
+EMOTION_THINKING = '🤔Thinking'
+EMOTION_DONE = '🥳Done'
+# 2026-12-15 定位：表情接口恒报 msg.dec.err 是因为 safe_msg_id 把加密
+# msgId 换成了随机 uuid。改用原始 msgId 后实测贴表情成功，恢复启用；
+# 文字占位随之自动停用（见 process 里的判断）。
+EMOTION_ENABLED = True
+_TOKEN = {'value': None, 'expiry': 0}
+_TOKEN_LOCK = threading.Lock()
+
+
+def get_access_token():
+    with _TOKEN_LOCK:
+        if _TOKEN['value'] and _TOKEN['expiry'] > time.time() + 60:
+            return _TOKEN['value']
+        creds = load_credentials()
+        if creds is None:
+            return None
+        import requests
+        resp = requests.post(
+            'https://api.dingtalk.com/v1.0/oauth2/accessToken',
+            json={'appKey': creds[0], 'appSecret': creds[1]}, timeout=5)
+        data = resp.json()
+        token = data.get('accessToken')
+        if not token:
+            raise RuntimeError('accessToken 接口没返回 token（HTTP %s）' % resp.status_code)
+        _TOKEN['value'] = token
+        _TOKEN['expiry'] = time.time() + float(data.get('expireIn') or 7200)
+        return token
+
+
+def emotion_call(action, msg_id, conversation_id, robot_code, name):
+    """action: 'reply' 贴表情 / 'recall' 撤表情。返回 True/False，不抛。"""
+    if not msg_id or not conversation_id:
+        return False
+    try:
+        token = get_access_token()
+        if not token:
+            return False
+        creds = load_credentials()
+        import requests
+        resp = requests.post(
+            'https://api.dingtalk.com/v1.0/robot/emotion/' + action,
+            json={
+                'robotCode': robot_code or (creds[0] if creds else ''),
+                'openMsgId': msg_id,
+                'openConversationId': conversation_id,
+                'emotionType': 2,
+                'emotionName': name,
+                'textEmotion': {
+                    'emotionId': '2659900',
+                    'emotionName': name,
+                    'text': name,
+                    'backgroundId': 'im_bg_1',
+                },
+            },
+            headers={'x-acs-dingtalk-access-token': token,
+                     'Content-Type': 'application/json'},
+            timeout=5)
+        if resp.status_code == 200:
+            return True
+        log_line('表情 %s %s 失败 HTTP %s：%s' % (
+            action, name, resp.status_code, resp.text[:200]))
+        return False
+    except Exception as e:
+        log_line('表情 %s %s 出错（不影响消息）：%s' % (action, name, e))
+        return False
+
+
+def mark_thinking(msg_id, conversation_id, robot_code):
+    """后台线程贴 Thinking。刚收到的消息偶有竞态 5xx，短重试两次。"""
+    if not EMOTION_ENABLED:
+        return
+    def _run():
+        for delay in (0, 0.4, 1.2):
+            if delay:
+                time.sleep(delay)
+            if emotion_call('reply', msg_id, conversation_id, robot_code,
+                            EMOTION_THINKING):
+                log_line('已贴 %s：%s' % (EMOTION_THINKING, msg_id))
+                return
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def mark_done(msg_id, conversation_id, robot_code, done=True):
+    """后台线程：撤 Thinking，成功回复时再贴 Done。"""
+    if not EMOTION_ENABLED:
+        return
+    def _run():
+        emotion_call('recall', msg_id, conversation_id, robot_code,
+                     EMOTION_THINKING)
+        if done and emotion_call('reply', msg_id, conversation_id,
+                                 robot_code, EMOTION_DONE):
+            log_line('已贴 %s：%s' % (EMOTION_DONE, msg_id))
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def sender_allowed(msg):
+    """返回 (allowed, pairing_pending)。白名单为空时放行但标记配对中。"""
+    staff_ids, user_ids = load_allowlist()
+    if not staff_ids and not user_ids:
+        return True, True
+    staff_id = str(getattr(msg, 'sender_staff_id', '') or '')
+    user_id = str(getattr(msg, 'sender_id', '') or '')
+    if staff_id and staff_id in staff_ids:
+        return True, False
+    if user_id and user_id in user_ids:
+        return True, False
+    return False, False
 
 
 def chunk_text(text, limit=CHUNK_LIMIT):
@@ -191,6 +330,7 @@ def download_media(handler, download_code, msg_id, kind, content):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'wb') as f:
         f.write(data)
+    os.chmod(path, 0o600)
     return rel, None
 
 
@@ -206,14 +346,40 @@ def build_handler(dingtalk_stream):
             if str(getattr(msg, 'conversation_type', '')) == '2' and getattr(msg, 'is_in_at_list', None) is False:
                 log_line('群聊未 @ 的消息，跳过 %s' % getattr(msg, 'message_id', ''))
                 return dingtalk_stream.AckMessage.STATUS_OK, 'OK'
+            # 发送者白名单：绑定后只收机主本人的消息，其他人 @ 也不唤醒 worker，
+            # 且在下载媒体之前就丢弃。白名单为空（配对中）时放行并打标记，
+            # 由 worker 核对一次性配对码后再绑定。
+            allowed, pairing_pending = sender_allowed(msg)
+            if not allowed:
+                log_line('非白名单发送者，跳过 %s（%s）' % (
+                    getattr(msg, 'message_id', ''),
+                    getattr(msg, 'sender_nick', None) or 'unknown'))
+                return dingtalk_stream.AckMessage.STATUS_OK, 'OK'
+            early_id = safe_msg_id(getattr(msg, 'message_id', None))
+            if os.path.exists(os.path.join(INBOX, early_id + '.json')):
+                return dingtalk_stream.AckMessage.STATUS_OK, 'OK'  # 去重
+            # 先反馈再处理（媒体下载可能耗时），让用户立刻看到已收到。
+            # 表情接口对这个应用不可用（msg.dec.err），改即时文字占位；
+            # EMOTION_ENABLED 打开后恢复贴表情。
+            mark_thinking(getattr(msg, 'message_id', None),
+                          getattr(msg, 'conversation_id', None),
+                          getattr(msg, 'robot_code', None))
+            if not EMOTION_ENABLED:
+                def _ack(handler=self, incoming=msg, mid=early_id):
+                    try:
+                        handler.reply_text('🤔Thinking…', incoming)
+                        log_line('已发 Thinking 占位：%s' % mid)
+                    except Exception as e:
+                        log_line('Thinking 占位发送失败（不影响回复）：%s' % e)
+                threading.Thread(target=_ack, daemon=True).start()
             record = build_inbox_record(
                 msg,
                 lambda code, mid, kind, content: download_media(self, code, mid, kind, content))
+            if pairing_pending:
+                record['pairing_pending'] = True
             msg_id = record['message_id']
             inbox_file = os.path.join(INBOX, msg_id + '.json')
-            if os.path.exists(inbox_file):
-                return dingtalk_stream.AckMessage.STATUS_OK, 'OK'  # 去重
-            atomic_write_json(inbox_file, record, 0o644)
+            atomic_write_json(inbox_file, record, 0o600)
             STATUS['last_msg_at'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
             STATUS['last_poll_at'] = STATUS['last_msg_at']
             log_line('收到钉钉消息 %s（%s，%d 字）来自 %s' % (
@@ -299,10 +465,14 @@ def build_inbox_record(msg, download_fn=None):
         record_extra = {}
     record = {
         'message_id': msg_id,
+        # 原始加密 msgId：表情接口 openMsgId 必须用这个，不能用文件名 id。
+        'raw_message_id': getattr(msg, 'message_id', None),
         'from_staff_id': getattr(msg, 'sender_staff_id', None),
         'from_user_id': getattr(msg, 'sender_id', None),
         'sender_nick': getattr(msg, 'sender_nick', None),
         'conversation_id': getattr(msg, 'conversation_id', None),
+        'robot_code': getattr(msg, 'robot_code', None),
+        'open_thread_id': (getattr(msg, 'extensions', {}) or {}).get('openThreadId'),
         'conversation_type': getattr(msg, 'conversation_type', None),
         'conversation_title': getattr(msg, 'conversation_title', None),
         'is_in_at_list': getattr(msg, 'is_in_at_list', None),
@@ -358,6 +528,11 @@ def process_outbox(handler):
             os.remove(claimed)
             continue
         kind = job.get('kind') or 'text'
+        # 表情定位：优先 outbox 字段，缺了从原 inbox 记录补。
+        _inbox = read_json(os.path.join(INBOX, reply_to + '.json')) or {}
+        conv_id = job.get('conversation_id') or _inbox.get('conversation_id')
+        robot_code = job.get('robot_code') or _inbox.get('robot_code')
+        raw_msg_id = _inbox.get('raw_message_id') or reply_to
         text = job.get('text')
         webhook = job.get('session_webhook')
         if kind not in ('text', 'markdown'):
@@ -366,20 +541,24 @@ def process_outbox(handler):
             archive(claimed, name, dict(job, status='unsupported',
                                         error='kind=%s send untested' % kind))
             log_line('outbox %s 的 kind=%s 未实测，不发，已归档' % (reply_to, kind))
+            mark_done(raw_msg_id, conv_id, robot_code, done=False)
             continue
         if not isinstance(text, str) or not text:
             archive(claimed, name, dict(job, status='failed', error='empty text'))
+            mark_done(raw_msg_id, conv_id, robot_code, done=False)
             continue
         if not webhook:
             archive(claimed, name, dict(job, status='failed',
                                         error='no session webhook'))
             log_line('outbox %s 没有 session webhook，发不出去，已归档' % reply_to)
+            mark_done(raw_msg_id, conv_id, robot_code, done=False)
             continue
         expiry_ms = job.get('session_webhook_expired_time')
         if isinstance(expiry_ms, (int, float)) and time.time() * 1000 > expiry_ms:
             archive(claimed, name, dict(job, status='failed',
                                         error='session webhook expired'))
             log_line('outbox %s 的 session webhook 已过期，发不出去，已归档' % reply_to)
+            mark_done(raw_msg_id, conv_id, robot_code, done=False)
             continue
         # 去重：同一条消息已发过相同正文就不再发。
         # 实测一案（2026-11-13 北京天气）：同一 outbox 被写了两次，daemon 在
@@ -402,14 +581,16 @@ def process_outbox(handler):
             archive(claimed, name, dict(job, status='sent',
                                         sent_at=time.strftime('%Y-%m-%dT%H:%M:%S%z')))
             log_line('已发回钉钉：reply_to=%s（%d 字，kind=%s）' % (reply_to, len(text), kind))
+            mark_done(raw_msg_id, conv_id, robot_code, done=True)
         except Exception as e:
             log_line('发回失败（第 %d 次）reply_to=%s：%s' % (attempts, reply_to, e))
             if attempts >= OUTBOX_MAX_ATTEMPTS:
                 archive(claimed, name, dict(job, status='failed',
                                             error=str(e)[:200]))
+                mark_done(raw_msg_id, conv_id, robot_code, done=False)
             else:
                 job['_attempts'] = attempts
-                atomic_write_json(claimed, job, 0o644)
+                atomic_write_json(claimed, job, 0o600)
                 try:
                     os.rename(claimed, outbox_file)
                 except OSError:
@@ -417,7 +598,7 @@ def process_outbox(handler):
 
 
 def archive(claimed_path, name, job):
-    atomic_write_json(os.path.join(SENT, name), job, 0o644)
+    atomic_write_json(os.path.join(SENT, name), job, 0o600)
     try:
         os.remove(claimed_path)
     except OSError:
@@ -506,7 +687,9 @@ def main():
     def _stop(signum, frame):
         log_line('收到信号 %s，退出' % signum)
         STOP.set()
-        raise SystemExit(0)  # 主线程正在 start_forever 里，抛出去才能停下来
+        # SDK 的 start_forever 重连循环会吞掉 SystemExit 继续重连
+        # （2026-12-15 实测 SIGTERM 后又连上了），直接硬退出。
+        os._exit(0)
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)

@@ -13,7 +13,15 @@ source "$HATCH_HOOK_RUNTIME"
 
 ROOT="${CHATBOT_BRIDGE_DINGTALK:-$HOME/workspace/chatbot-muse-bridge/dingtalk}"
 SEEN_FILE="$HOME/hooks/state/dingtalk-muse-seen.txt"
-mkdir -p "$(dirname "$SEEN_FILE")"
+mkdir -p "$(dirname "$SEEN_FILE")" "$ROOT/logs" "$ROOT/inbox"
+
+# dry-run 只报告状态：不保活、不写 seen，避免测试污染真实队列
+if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
+  COUNT=$(find "$ROOT/inbox" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)
+  silent "dry run: dingtalk inbox has $COUNT file(s)" "{\"inbox_count\": $COUNT}"
+  exit 0
+fi
+
 touch "$SEEN_FILE"
 
 # 1) 保活（脚本内部有 30 秒防重复拉闸）
